@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::AgentControl;
 use crate::CodexThread;
 use crate::ThreadManager;
 use crate::config::AgentRoleConfig;
@@ -33,6 +34,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::FileSystemSandboxPolicy;
 use codex_protocol::protocol::InitialHistory;
@@ -46,6 +48,7 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
+use codex_protocol::protocol::WarningEvent;
 use codex_protocol::user_input::UserInput;
 use core_test_support::TempDirExt;
 use pretty_assertions::assert_eq;
@@ -84,6 +87,137 @@ fn function_payload(args: serde_json::Value) -> ToolPayload {
 
 fn parse_agent_id(id: &str) -> ThreadId {
     ThreadId::from_string(id).expect("agent id should be valid")
+}
+
+#[derive(Clone, Copy)]
+enum SpawnedAgentOutcome {
+    HardFail,
+    RetriedSuccess,
+    ImmediateSuccess,
+}
+
+async fn spawn_agent_v1(
+    parent_session: Arc<crate::session::session::Session>,
+    message: &str,
+) -> ThreadId {
+    let output = SpawnAgentHandler
+        .handle(invocation(
+            parent_session.clone(),
+            parent_session.new_default_turn().await,
+            "spawn_agent",
+            function_payload(json!({"message": message})),
+        ))
+        .await
+        .expect("child spawn should succeed");
+    let (content, success) = expect_text_output(output);
+    let result: serde_json::Value =
+        serde_json::from_str(&content).expect("spawn result should be json");
+    assert_eq!(success, Some(true));
+    parse_agent_id(
+        result
+            .get("agent_id")
+            .and_then(serde_json::Value::as_str)
+            .expect("spawn result should include agent_id"),
+    )
+}
+
+async fn emit_spawned_agent_outcome(thread: &Arc<CodexThread>, outcome: SpawnedAgentOutcome) {
+    let turn = thread.codex.session.new_default_turn().await;
+    match outcome {
+        SpawnedAgentOutcome::HardFail => {
+            thread
+                .codex
+                .session
+                .send_event(
+                    turn.as_ref(),
+                    EventMsg::Error(ErrorEvent {
+                        message: "simulated hard fail".to_string(),
+                        codex_error_info: None,
+                    }),
+                )
+                .await;
+        }
+        SpawnedAgentOutcome::RetriedSuccess => {
+            thread
+                .codex
+                .session
+                .send_event(
+                    turn.as_ref(),
+                    EventMsg::Warning(WarningEvent {
+                        message: "stream disconnected - retrying sampling request (1/5 in 50ms)..."
+                            .to_string(),
+                    }),
+                )
+                .await;
+            thread
+                .codex
+                .session
+                .send_event(
+                    turn.as_ref(),
+                    EventMsg::TurnComplete(TurnCompleteEvent {
+                        turn_id: turn.sub_id.clone(),
+                        last_agent_message: Some("recovered after retry".to_string()),
+                        completed_at: None,
+                        duration_ms: None,
+                    }),
+                )
+                .await;
+        }
+        SpawnedAgentOutcome::ImmediateSuccess => {
+            thread
+                .codex
+                .session
+                .send_event(
+                    turn.as_ref(),
+                    EventMsg::TurnComplete(TurnCompleteEvent {
+                        turn_id: turn.sub_id.clone(),
+                        last_agent_message: Some("completed immediately".to_string()),
+                        completed_at: None,
+                        duration_ms: None,
+                    }),
+                )
+                .await;
+        }
+    }
+}
+
+async fn wait_for_released_agent(control: &AgentControl, agent_id: ThreadId) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(control.get_status(agent_id).await, AgentStatus::NotFound) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("spawned child should be released");
+}
+
+async fn wait_for_child_edges_with_status(
+    state_db: &codex_rollout::state_db::StateDbHandle,
+    parent_thread_id: ThreadId,
+    status: codex_state::DirectionalThreadSpawnEdgeStatus,
+    expected_children: &[ThreadId],
+) {
+    let mut expected_children = expected_children.to_vec();
+    expected_children.sort_by_key(std::string::ToString::to_string);
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut child_ids = state_db
+                .list_thread_spawn_children_with_status(parent_thread_id, status)
+                .await
+                .expect("persisted child list should load");
+            child_ids.sort_by_key(std::string::ToString::to_string);
+            if child_ids == expected_children {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("spawn-edge status should converge");
 }
 
 fn thread_manager() -> ThreadManager {
@@ -2757,6 +2891,65 @@ async fn wait_agent_returns_final_status_without_timeout() {
 }
 
 #[tokio::test]
+async fn wait_agent_returns_errored_status_without_timeout() {
+    let (mut session, turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    session.services.agent_control = manager.agent_control();
+    let config = turn.config.as_ref().clone();
+    let thread = manager.start_thread(config).await.expect("start thread");
+    let agent_id = thread.thread_id;
+    let mut status_rx = manager
+        .agent_control()
+        .subscribe_status(agent_id)
+        .await
+        .expect("subscribe should succeed");
+
+    thread
+        .thread
+        .codex
+        .session
+        .send_event(
+            turn.as_ref(),
+            EventMsg::Error(ErrorEvent {
+                message: "simulated 502".to_string(),
+                codex_error_info: None,
+            }),
+        )
+        .await;
+    let _ = timeout(Duration::from_secs(1), status_rx.changed())
+        .await
+        .expect("errored status should arrive");
+
+    let invocation = invocation(
+        Arc::new(session),
+        Arc::new(turn),
+        "wait_agent",
+        function_payload(json!({
+            "targets": [agent_id.to_string()],
+            "timeout_ms": 1000
+        })),
+    );
+    let output = WaitAgentHandler
+        .handle(invocation)
+        .await
+        .expect("wait_agent should succeed");
+    let (content, success) = expect_text_output(output);
+    let result: wait::WaitAgentResult =
+        serde_json::from_str(&content).expect("wait_agent result should be json");
+    assert_eq!(
+        result,
+        wait::WaitAgentResult {
+            status: HashMap::from([(
+                agent_id.to_string(),
+                AgentStatus::Errored("simulated 502".to_string()),
+            )]),
+            timed_out: false
+        }
+    );
+    assert_eq!(success, None);
+}
+
+#[tokio::test]
 async fn multi_agent_v2_wait_agent_returns_summary_for_mailbox_activity() {
     let (mut session, mut turn) = make_session_and_context().await;
     let manager = thread_manager();
@@ -3261,6 +3454,244 @@ async fn close_agent_submits_shutdown_and_returns_previous_status() {
 
     let status_after = manager.agent_control().get_status(agent_id).await;
     assert_eq!(status_after, AgentStatus::NotFound);
+}
+
+#[tokio::test]
+async fn single_hard_fail_closes_edge() {
+    let (_session, turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let mut config = turn.config.as_ref().clone();
+    config
+        .features
+        .enable(Feature::Sqlite)
+        .expect("test config should allow sqlite");
+
+    let parent = manager
+        .start_thread(config)
+        .await
+        .expect("parent thread should start");
+    let parent_thread_id = parent.thread_id;
+    let parent_session = parent.thread.codex.session.clone();
+    let state_db = parent
+        .thread
+        .state_db()
+        .expect("sqlite state db should be available for source integration test");
+
+    let child_thread_id = spawn_agent_v1(parent_session, "hello hard fail").await;
+    let child_thread = manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child thread should exist");
+
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
+        &[child_thread_id],
+    )
+    .await;
+
+    emit_spawned_agent_outcome(&child_thread, SpawnedAgentOutcome::HardFail).await;
+    wait_for_released_agent(&manager.agent_control(), child_thread_id).await;
+
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
+        &[],
+    )
+    .await;
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Closed,
+        &[child_thread_id],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn single_retried_success_closes_edge() {
+    let (_session, turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let mut config = turn.config.as_ref().clone();
+    config
+        .features
+        .enable(Feature::Sqlite)
+        .expect("test config should allow sqlite");
+
+    let parent = manager
+        .start_thread(config)
+        .await
+        .expect("parent thread should start");
+    let parent_thread_id = parent.thread_id;
+    let parent_session = parent.thread.codex.session.clone();
+    let state_db = parent
+        .thread
+        .state_db()
+        .expect("sqlite state db should be available for source integration test");
+
+    let child_thread_id = spawn_agent_v1(parent_session, "hello retried success").await;
+    let child_thread = manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child thread should exist");
+
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
+        &[child_thread_id],
+    )
+    .await;
+
+    emit_spawned_agent_outcome(&child_thread, SpawnedAgentOutcome::RetriedSuccess).await;
+    wait_for_released_agent(&manager.agent_control(), child_thread_id).await;
+
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
+        &[],
+    )
+    .await;
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Closed,
+        &[child_thread_id],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn parallel_mixed_2_closes_edges() {
+    let (_session, turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let mut config = turn.config.as_ref().clone();
+    config
+        .features
+        .enable(Feature::Sqlite)
+        .expect("test config should allow sqlite");
+
+    let parent = manager
+        .start_thread(config)
+        .await
+        .expect("parent thread should start");
+    let parent_thread_id = parent.thread_id;
+    let parent_session = parent.thread.codex.session.clone();
+    let state_db = parent
+        .thread
+        .state_db()
+        .expect("sqlite state db should be available for source integration test");
+
+    let hard_fail_thread_id = spawn_agent_v1(parent_session.clone(), "parallel hard fail").await;
+    let retried_success_thread_id =
+        spawn_agent_v1(parent_session, "parallel retried success").await;
+    let hard_fail_thread = manager
+        .get_thread(hard_fail_thread_id)
+        .await
+        .expect("hard-fail child thread should exist");
+    let retried_success_thread = manager
+        .get_thread(retried_success_thread_id)
+        .await
+        .expect("retried-success child thread should exist");
+
+    let mut expected_closed = vec![hard_fail_thread_id, retried_success_thread_id];
+    expected_closed.sort_by_key(std::string::ToString::to_string);
+
+    emit_spawned_agent_outcome(&hard_fail_thread, SpawnedAgentOutcome::HardFail).await;
+    emit_spawned_agent_outcome(&retried_success_thread, SpawnedAgentOutcome::RetriedSuccess).await;
+    wait_for_released_agent(&manager.agent_control(), hard_fail_thread_id).await;
+    wait_for_released_agent(&manager.agent_control(), retried_success_thread_id).await;
+
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
+        &[],
+    )
+    .await;
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Closed,
+        &expected_closed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn parallel_mixed_3_closes_edges() {
+    let (_session, turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let mut config = turn.config.as_ref().clone();
+    config
+        .features
+        .enable(Feature::Sqlite)
+        .expect("test config should allow sqlite");
+
+    let parent = manager
+        .start_thread(config)
+        .await
+        .expect("parent thread should start");
+    let parent_thread_id = parent.thread_id;
+    let parent_session = parent.thread.codex.session.clone();
+    let state_db = parent
+        .thread
+        .state_db()
+        .expect("sqlite state db should be available for source integration test");
+
+    let hard_fail_thread_id = spawn_agent_v1(parent_session.clone(), "mixed 3 hard fail").await;
+    let retried_success_thread_id =
+        spawn_agent_v1(parent_session.clone(), "mixed 3 retried success").await;
+    let immediate_success_thread_id =
+        spawn_agent_v1(parent_session, "mixed 3 immediate success").await;
+    let hard_fail_thread = manager
+        .get_thread(hard_fail_thread_id)
+        .await
+        .expect("hard-fail child thread should exist");
+    let retried_success_thread = manager
+        .get_thread(retried_success_thread_id)
+        .await
+        .expect("retried-success child thread should exist");
+    let immediate_success_thread = manager
+        .get_thread(immediate_success_thread_id)
+        .await
+        .expect("immediate-success child thread should exist");
+
+    let mut expected_closed = vec![
+        hard_fail_thread_id,
+        retried_success_thread_id,
+        immediate_success_thread_id,
+    ];
+    expected_closed.sort_by_key(std::string::ToString::to_string);
+
+    emit_spawned_agent_outcome(&hard_fail_thread, SpawnedAgentOutcome::HardFail).await;
+    emit_spawned_agent_outcome(&retried_success_thread, SpawnedAgentOutcome::RetriedSuccess).await;
+    emit_spawned_agent_outcome(
+        &immediate_success_thread,
+        SpawnedAgentOutcome::ImmediateSuccess,
+    )
+    .await;
+    wait_for_released_agent(&manager.agent_control(), hard_fail_thread_id).await;
+    wait_for_released_agent(&manager.agent_control(), retried_success_thread_id).await;
+    wait_for_released_agent(&manager.agent_control(), immediate_success_thread_id).await;
+
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
+        &[],
+    )
+    .await;
+    wait_for_child_edges_with_status(
+        &state_db,
+        parent_thread_id,
+        codex_state::DirectionalThreadSpawnEdgeStatus::Closed,
+        &expected_closed,
+    )
+    .await;
 }
 
 #[tokio::test]

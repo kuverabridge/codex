@@ -7,6 +7,31 @@
 use super::*;
 
 impl App {
+    fn not_loaded_reconcile_target(&self, notification: &ServerNotification) -> Option<ThreadId> {
+        let ServerNotification::ThreadStatusChanged(notification) = notification else {
+            return None;
+        };
+        if !matches!(
+            notification.status,
+            codex_app_server_protocol::ThreadStatus::NotLoaded
+        ) {
+            return None;
+        }
+        let thread_id = ThreadId::from_string(&notification.thread_id).ok()?;
+        let is_non_primary_active =
+            self.active_thread_id == Some(thread_id) && self.primary_thread_id != Some(thread_id);
+        let is_known_agent = self.primary_thread_id != Some(thread_id)
+            && self.agent_navigation.get(&thread_id).is_some();
+        let is_side_thread = self.side_threads.contains_key(&thread_id);
+        (is_non_primary_active || is_known_agent || is_side_thread).then_some(thread_id)
+    }
+
+    fn reconcile_not_loaded_thread_visibility(&mut self, notification: &ServerNotification) {
+        if let Some(thread_id) = self.not_loaded_reconcile_target(notification) {
+            self.mark_agent_picker_thread_closed(thread_id);
+        }
+    }
+
     pub(super) async fn shutdown_current_thread(&mut self, app_server: &mut AppServerSession) {
         if let Some(thread_id) = self.chat_widget.thread_id() {
             // Clear any in-flight rollback guard when switching threads.
@@ -1316,6 +1341,7 @@ impl App {
         );
         match event {
             ThreadBufferedEvent::Notification(notification) => {
+                self.reconcile_not_loaded_thread_visibility(&notification);
                 self.chat_widget
                     .handle_server_notification(notification, /*replay_kind*/ None);
             }
@@ -1342,9 +1368,11 @@ impl App {
 
     pub(super) fn handle_thread_event_replay(&mut self, event: ThreadBufferedEvent) {
         match event {
-            ThreadBufferedEvent::Notification(notification) => self
-                .chat_widget
-                .handle_server_notification(notification, Some(ReplayKind::ThreadSnapshot)),
+            ThreadBufferedEvent::Notification(notification) => {
+                self.reconcile_not_loaded_thread_visibility(&notification);
+                self.chat_widget
+                    .handle_server_notification(notification, Some(ReplayKind::ThreadSnapshot))
+            }
             ThreadBufferedEvent::Request(request) => self
                 .chat_widget
                 .handle_server_request(request, Some(ReplayKind::ThreadSnapshot)),
@@ -1428,5 +1456,59 @@ impl App {
             tui.frame_requester().schedule_frame();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::make_test_app;
+    use codex_app_server_protocol::ThreadStatus;
+    use codex_app_server_protocol::ThreadStatusChangedNotification;
+
+    fn not_loaded_notification(thread_id: ThreadId) -> ServerNotification {
+        ServerNotification::ThreadStatusChanged(ThreadStatusChangedNotification {
+            thread_id: thread_id.to_string(),
+            status: ThreadStatus::NotLoaded,
+        })
+    }
+
+    #[tokio::test]
+    async fn active_non_primary_shutdown_target_ignores_not_loaded_notifications() {
+        let mut app = make_test_app().await;
+        let primary_thread_id = ThreadId::new();
+        let child_thread_id = ThreadId::new();
+        app.primary_thread_id = Some(primary_thread_id);
+        app.active_thread_id = Some(child_thread_id);
+
+        assert_eq!(
+            app.active_non_primary_shutdown_target(&not_loaded_notification(child_thread_id)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn not_loaded_marks_active_agent_closed_without_failover() {
+        let mut app = make_test_app().await;
+        let primary_thread_id = ThreadId::new();
+        let child_thread_id = ThreadId::new();
+        app.primary_thread_id = Some(primary_thread_id);
+        app.active_thread_id = Some(child_thread_id);
+        app.upsert_agent_picker_thread(
+            child_thread_id,
+            Some("atlas".to_string()),
+            Some("explorer".to_string()),
+            /*is_closed*/ false,
+        );
+
+        app.reconcile_not_loaded_thread_visibility(&not_loaded_notification(child_thread_id));
+
+        assert_eq!(app.active_thread_id, Some(child_thread_id));
+        assert!(
+            app.agent_navigation
+                .get(&child_thread_id)
+                .expect("child thread should remain in navigation")
+                .is_closed
+        );
     }
 }

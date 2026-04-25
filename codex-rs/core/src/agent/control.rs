@@ -472,6 +472,11 @@ impl AgentControl {
                         Ok(_) => true,
                         Err(err) => {
                             warn!("failed to resume descendant thread {child_thread_id}: {err}");
+                            self.persist_closed_spawn_edge_with_state_db(
+                                &state_db_ctx,
+                                child_thread_id,
+                            )
+                            .await;
                             false
                         }
                     }
@@ -661,17 +666,27 @@ impl AgentControl {
         result: CodexResult<String>,
     ) -> CodexResult<String> {
         if matches!(result, Err(CodexErr::InternalAgentDied)) {
-            let _ = state.remove_thread(&agent_id).await;
-            self.state.release_spawned_thread(agent_id);
+            self.release_live_thread(state, agent_id, None, /*persist_closed_edge*/ true)
+                .await;
         }
         result
     }
 
-    /// Submit a shutdown request for a live agent without marking it explicitly closed in
-    /// persisted spawn-edge state.
+    /// Submit a shutdown request for a live agent and persist the direct spawn edge as closed
+    /// when the target is a thread-spawn child.
     pub(crate) async fn shutdown_live_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
+        self.shutdown_live_agent_with_edge_policy(agent_id, /*persist_closed_edge*/ true)
+            .await
+    }
+
+    async fn shutdown_live_agent_with_edge_policy(
+        &self,
+        agent_id: ThreadId,
+        persist_closed_edge: bool,
+    ) -> CodexResult<String> {
         let state = self.upgrade()?;
-        let result = if let Ok(thread) = state.get_thread(agent_id).await {
+        let thread = state.get_thread(agent_id).await.ok();
+        let result = if let Some(thread) = thread.as_ref() {
             thread.codex.session.ensure_rollout_materialized().await;
             thread.codex.session.flush_rollout().await?;
             if matches!(thread.agent_status().await, AgentStatus::Shutdown) {
@@ -682,32 +697,31 @@ impl AgentControl {
         } else {
             state.send_op(agent_id, Op::Shutdown {}).await
         };
-        let _ = state.remove_thread(&agent_id).await;
-        self.state.release_spawned_thread(agent_id);
+        self.release_live_thread(&state, agent_id, thread, persist_closed_edge)
+            .await;
         result
     }
 
     /// Mark `agent_id` as explicitly closed in persisted spawn-edge state, then shut down the
     /// agent and any live descendants reached from the in-memory tree.
     pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let state = self.upgrade()?;
-        if let Ok(thread) = state.get_thread(agent_id).await
-            && let Some(state_db_ctx) = thread.state_db()
-            && let Err(err) = state_db_ctx
-                .set_thread_spawn_edge_status(agent_id, DirectionalThreadSpawnEdgeStatus::Closed)
-                .await
-        {
-            warn!("failed to persist thread-spawn edge status for {agent_id}: {err}");
-        }
         self.shutdown_agent_tree(agent_id).await
     }
 
     /// Shut down `agent_id` and any live descendants reachable from the in-memory spawn tree.
     async fn shutdown_agent_tree(&self, agent_id: ThreadId) -> CodexResult<String> {
         let descendant_ids = self.live_thread_spawn_descendants(agent_id).await?;
-        let result = self.shutdown_live_agent(agent_id).await;
+        let result = self
+            .shutdown_live_agent_with_edge_policy(agent_id, /*persist_closed_edge*/ true)
+            .await;
         for descendant_id in descendant_ids {
-            match self.shutdown_live_agent(descendant_id).await {
+            match self
+                .shutdown_live_agent_with_edge_policy(
+                    descendant_id,
+                    /*persist_closed_edge*/ false,
+                )
+                .await
+            {
                 Ok(_) | Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied) => {}
                 Err(err) => return Err(err),
             }
@@ -942,6 +956,11 @@ impl AgentControl {
                 return;
             };
             let child_thread = state.get_thread(child_thread_id).await.ok();
+            if let Some(thread) = child_thread.as_ref() {
+                control
+                    .persist_closed_spawn_edge_for_thread(thread, child_thread_id)
+                    .await;
+            }
             let message = format_subagent_notification_message(child_reference.as_str(), &status);
             if child_agent_path.is_some()
                 && child_thread
@@ -1140,6 +1159,52 @@ impl AgentControl {
             .await
         {
             warn!("failed to persist thread-spawn edge: {err}");
+        }
+    }
+
+    async fn release_live_thread(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        thread_id: ThreadId,
+        thread: Option<Arc<crate::CodexThread>>,
+        persist_closed_edge: bool,
+    ) {
+        if persist_closed_edge {
+            if let Some(thread) = thread.as_ref() {
+                self.persist_closed_spawn_edge_for_thread(thread, thread_id)
+                    .await;
+            }
+        }
+        let _ = state.remove_thread(&thread_id).await;
+        self.state.release_spawned_thread(thread_id);
+    }
+
+    async fn persist_closed_spawn_edge_for_thread(
+        &self,
+        thread: &crate::CodexThread,
+        thread_id: ThreadId,
+    ) {
+        let snapshot = thread.config_snapshot().await;
+        if thread_spawn_parent_thread_id(&snapshot.session_source).is_none() {
+            return;
+        }
+        let Some(state_db_ctx) = thread.state_db() else {
+            return;
+        };
+        self.persist_closed_spawn_edge_with_state_db(&state_db_ctx, thread_id)
+            .await;
+    }
+
+    async fn persist_closed_spawn_edge_with_state_db(
+        &self,
+        state_db_ctx: &state_db::StateDbHandle,
+        thread_id: ThreadId,
+    ) {
+        if let Err(err) = state_db_ctx
+            .set_thread_spawn_edge_status(thread_id, DirectionalThreadSpawnEdgeStatus::Closed)
+            .await
+        {
+            warn!("failed to persist thread-spawn edge status for {thread_id}: {err}");
         }
     }
 

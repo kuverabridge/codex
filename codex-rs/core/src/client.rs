@@ -107,6 +107,8 @@ use crate::client_common::ResponseStream;
 use crate::flags::CODEX_RS_SSE_FIXTURE;
 use crate::util::emit_feedback_auth_recovery_tags;
 use codex_api::map_api_error;
+use codex_client::RetryOn;
+use codex_client::backoff;
 use codex_feedback::FeedbackRequestTags;
 use codex_feedback::emit_feedback_request_tags_with_auth_env;
 use codex_login::auth_env_telemetry::AuthEnvTelemetry;
@@ -139,6 +141,7 @@ const RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE: &str = "responses_websockets=20
 const RESPONSES_ENDPOINT: &str = "/responses";
 const RESPONSES_COMPACT_ENDPOINT: &str = "/responses/compact";
 const MEMORIES_SUMMARIZE_ENDPOINT: &str = "/memories/trace_summarize";
+const WEBSOCKET_TRANSPORT_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 #[cfg(test)]
 pub(crate) const WEBSOCKET_CONNECT_TIMEOUT: Duration =
     Duration::from_millis(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS);
@@ -264,6 +267,18 @@ impl WebsocketSession {
 enum WebsocketStreamOutcome {
     Stream(ResponseStream),
     FallbackToHttp,
+}
+
+fn websocket_transport_retry_on() -> RetryOn {
+    RetryOn {
+        retry_429: false,
+        retry_5xx: true,
+        retry_transport: true,
+    }
+}
+
+fn is_websocket_transport_fallback_candidate(err: &TransportError) -> bool {
+    websocket_transport_retry_on().should_retry(err, /*attempt*/ 0, /*max_attempts*/ 1)
 }
 
 /// Result of opening a WebRTC Realtime call.
@@ -866,6 +881,46 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    async fn handle_websocket_transport_error(
+        &mut self,
+        err: ApiError,
+        attempt: &mut u64,
+    ) -> std::result::Result<Option<WebsocketStreamOutcome>, ApiError> {
+        let ApiError::Transport(transport_error) = &err else {
+            return Err(err);
+        };
+
+        let max_attempts = self.client.state.provider.info().stream_max_retries();
+        let retry_on = websocket_transport_retry_on();
+        if retry_on.should_retry(transport_error, *attempt, max_attempts) {
+            *attempt += 1;
+            let delay = backoff(WEBSOCKET_TRANSPORT_RETRY_BASE_DELAY, *attempt);
+            warn!(
+                attempt = *attempt,
+                max_attempts,
+                delay_ms = delay.as_millis() as u64,
+                error = %telemetry_transport_error_message(transport_error),
+                "responses websocket transport failed; retrying"
+            );
+            self.reset_websocket_session();
+            tokio::time::sleep(delay).await;
+            return Ok(None);
+        }
+
+        if is_websocket_transport_fallback_candidate(transport_error) {
+            warn!(
+                attempts = *attempt + 1,
+                max_attempts,
+                error = %telemetry_transport_error_message(transport_error),
+                "responses websocket transport retry budget exhausted; falling back to http"
+            );
+            self.reset_websocket_session();
+            return Ok(Some(WebsocketStreamOutcome::FallbackToHttp));
+        }
+
+        Err(err)
+    }
+
     pub(crate) fn disable_cached_websocket_session_on_drop(&mut self) {
         self.cache_websocket_session_on_drop = false;
     }
@@ -1324,6 +1379,7 @@ impl ModelClientSession {
             .as_ref()
             .map(AuthManager::unauthorized_recovery);
         let mut pending_retry = PendingUnauthorizedRetry::default();
+        let mut websocket_transport_attempt = 0;
         loop {
             let client_setup = self
                 .client
@@ -1389,7 +1445,14 @@ impl ModelClientSession {
                     );
                     continue;
                 }
-                Err(err) => return Err(map_api_error(err)),
+                Err(err) => match self
+                    .handle_websocket_transport_error(err, &mut websocket_transport_attempt)
+                    .await
+                {
+                    Ok(Some(outcome)) => return Ok(outcome),
+                    Ok(None) => continue,
+                    Err(err) => return Err(map_api_error(err)),
+                },
             }
 
             let ws_request = self.prepare_websocket_request(ws_payload, &request);
@@ -1399,10 +1462,34 @@ impl ModelClientSession {
                     "websocket connection is unavailable".to_string(),
                 ))
             })?;
-            let stream_result = stream_result
+            let stream_result = match stream_result
                 .stream_request(ws_request, self.websocket_session.connection_reused())
                 .await
-                .map_err(map_api_error)?;
+            {
+                Ok(stream_result) => stream_result,
+                Err(ApiError::Transport(
+                    unauthorized_transport @ TransportError::Http { status, .. },
+                )) if status == StatusCode::UNAUTHORIZED => {
+                    pending_retry = PendingUnauthorizedRetry::from_recovery(
+                        handle_unauthorized(
+                            unauthorized_transport,
+                            &mut auth_recovery,
+                            session_telemetry,
+                        )
+                        .await?,
+                    );
+                    self.reset_websocket_session();
+                    continue;
+                }
+                Err(err) => match self
+                    .handle_websocket_transport_error(err, &mut websocket_transport_attempt)
+                    .await
+                {
+                    Ok(Some(outcome)) => return Ok(outcome),
+                    Ok(None) => continue,
+                    Err(err) => return Err(map_api_error(err)),
+                },
+            };
             let (stream, last_request_rx) =
                 map_response_stream(stream_result, session_telemetry.clone());
             self.websocket_session.last_response_rx = Some(last_request_rx);

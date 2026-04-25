@@ -235,6 +235,32 @@ async fn wait_for_live_thread_spawn_children(
     .expect("expected persisted child tree");
 }
 
+async fn wait_for_thread_spawn_children_with_status(
+    state_db: &codex_rollout::state_db::StateDbHandle,
+    parent_thread_id: ThreadId,
+    status: DirectionalThreadSpawnEdgeStatus,
+    expected_children: &[ThreadId],
+) {
+    let mut expected_children = expected_children.to_vec();
+    expected_children.sort_by_key(std::string::ToString::to_string);
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut child_ids = state_db
+                .list_thread_spawn_children_with_status(parent_thread_id, status)
+                .await
+                .expect("persisted child list should load");
+            child_ids.sort_by_key(std::string::ToString::to_string);
+            if child_ids == expected_children {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("expected persisted child status");
+}
+
 #[tokio::test]
 async fn send_input_errors_when_manager_dropped() {
     let control = AgentControl::default();
@@ -1414,6 +1440,189 @@ async fn completion_watcher_notifies_parent_when_child_is_missing() {
 }
 
 #[tokio::test]
+async fn child_terminal_error_persists_closed_edge() {
+    let harness = AgentControlHarness::new().await;
+    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+
+    let child_thread_id = harness
+        .control
+        .spawn_agent(
+            harness.config.clone(),
+            text_input("hello child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect("child spawn should succeed");
+
+    let child_thread = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child thread should exist");
+    let state_db = parent_thread
+        .state_db()
+        .expect("sqlite state db should be available for child terminal error test");
+
+    child_thread
+        .codex
+        .session
+        .send_event(
+            child_thread.codex.session.new_default_turn().await.as_ref(),
+            EventMsg::Error(ErrorEvent {
+                message: "simulated terminal child error".to_string(),
+                codex_error_info: None,
+            }),
+        )
+        .await;
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                harness.control.get_status(child_thread_id).await,
+                AgentStatus::Errored(ref message)
+                    if message == "simulated terminal child error"
+            ) {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("terminal child should retain its final errored status");
+
+    wait_for_thread_spawn_children_with_status(
+        &state_db,
+        parent_thread_id,
+        DirectionalThreadSpawnEdgeStatus::Open,
+        &[],
+    )
+    .await;
+    wait_for_thread_spawn_children_with_status(
+        &state_db,
+        parent_thread_id,
+        DirectionalThreadSpawnEdgeStatus::Closed,
+        &[child_thread_id],
+    )
+    .await;
+
+    let _ = harness
+        .control
+        .shutdown_agent_tree(parent_thread_id)
+        .await
+        .expect("tree shutdown should succeed");
+}
+
+#[tokio::test]
+async fn completion_watcher_marks_only_completed_child_edge_closed() {
+    let harness = AgentControlHarness::new().await;
+    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+
+    let child_thread_id = harness
+        .control
+        .spawn_agent(
+            harness.config.clone(),
+            text_input("hello child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect("child spawn should succeed");
+    let grandchild_thread_id = harness
+        .control
+        .spawn_agent(
+            harness.config.clone(),
+            text_input("hello grandchild"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: child_thread_id,
+                depth: 2,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("worker".to_string()),
+            })),
+        )
+        .await
+        .expect("grandchild spawn should succeed");
+
+    let child_thread = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child thread should exist");
+    let state_db = parent_thread
+        .state_db()
+        .expect("sqlite state db should be available");
+    wait_for_live_thread_spawn_children(&harness.control, parent_thread_id, &[child_thread_id])
+        .await;
+    wait_for_live_thread_spawn_children(&harness.control, child_thread_id, &[grandchild_thread_id])
+        .await;
+
+    let child_turn = child_thread.codex.session.new_default_turn().await;
+    child_thread
+        .codex
+        .session
+        .send_event(
+            child_turn.as_ref(),
+            EventMsg::TurnComplete(TurnCompleteEvent {
+                turn_id: child_turn.sub_id.clone(),
+                last_agent_message: Some("done".to_string()),
+                completed_at: None,
+                duration_ms: None,
+            }),
+        )
+        .await;
+
+    assert!(wait_for_subagent_notification(&parent_thread).await);
+    assert_eq!(
+        harness.control.get_status(child_thread_id).await,
+        AgentStatus::Completed(Some("done".to_string()))
+    );
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let open_descendants = state_db
+                .list_thread_spawn_descendants_with_status(
+                    parent_thread_id,
+                    DirectionalThreadSpawnEdgeStatus::Open,
+                )
+                .await
+                .expect("open descendants should load");
+            let closed_descendants = state_db
+                .list_thread_spawn_descendants_with_status(
+                    parent_thread_id,
+                    DirectionalThreadSpawnEdgeStatus::Closed,
+                )
+                .await
+                .expect("closed descendants should load");
+            if open_descendants == vec![grandchild_thread_id]
+                && closed_descendants == vec![child_thread_id]
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("completion watcher should persist only the completed child edge as closed");
+
+    let _ = harness
+        .control
+        .shutdown_agent_tree(parent_thread_id)
+        .await
+        .expect("tree shutdown should succeed");
+}
+
+#[tokio::test]
 async fn spawn_thread_subagent_gets_random_nickname_in_session_source() {
     let harness = AgentControlHarness::new().await;
     let (parent_thread_id, _parent_thread) = harness.start_thread().await;
@@ -2136,6 +2345,9 @@ async fn resume_closed_child_reopens_open_descendants() {
     persist_thread_for_tree_resume(&parent_thread, "parent persisted").await;
     persist_thread_for_tree_resume(&child_thread, "child persisted").await;
     persist_thread_for_tree_resume(&grandchild_thread, "grandchild persisted").await;
+    let state_db = parent_thread
+        .state_db()
+        .expect("sqlite state db should be available");
     wait_for_live_thread_spawn_children(&harness.control, parent_thread_id, &[child_thread_id])
         .await;
     wait_for_live_thread_spawn_children(&harness.control, child_thread_id, &[grandchild_thread_id])
@@ -2146,6 +2358,24 @@ async fn resume_closed_child_reopens_open_descendants() {
         .close_agent(child_thread_id)
         .await
         .expect("child close should succeed");
+
+    let open_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("open descendants should load");
+    assert_eq!(open_descendants, vec![grandchild_thread_id]);
+
+    let closed_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Closed,
+        )
+        .await
+        .expect("closed descendants should load");
+    assert_eq!(closed_descendants, vec![child_thread_id]);
 
     let resumed_child_thread_id = harness
         .control
@@ -2455,6 +2685,9 @@ async fn resume_agent_from_rollout_skips_descendants_when_parent_resume_fails() 
     persist_thread_for_tree_resume(&parent_thread, "parent persisted").await;
     persist_thread_for_tree_resume(&child_thread, "child persisted").await;
     persist_thread_for_tree_resume(&grandchild_thread, "grandchild persisted").await;
+    let state_db = parent_thread
+        .state_db()
+        .expect("sqlite state db should be available for subtree resume failure test");
     wait_for_live_thread_spawn_children(&harness.control, parent_thread_id, &[child_thread_id])
         .await;
     wait_for_live_thread_spawn_children(&harness.control, child_thread_id, &[grandchild_thread_id])
@@ -2496,9 +2729,245 @@ async fn resume_agent_from_rollout_skips_descendants_when_parent_resume_fails() 
         AgentStatus::NotFound
     );
 
+    let open_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("open descendants should load");
+    assert_eq!(open_descendants, vec![grandchild_thread_id]);
+
+    let closed_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Closed,
+        )
+        .await
+        .expect("closed descendants should load");
+    assert_eq!(closed_descendants, vec![child_thread_id]);
+
     let _ = harness
         .control
         .shutdown_agent_tree(parent_thread_id)
         .await
         .expect("tree shutdown after partial subtree resume should succeed");
+}
+
+#[tokio::test]
+async fn shutdown_live_agent_marks_only_target_edge_closed() {
+    let harness = AgentControlHarness::new().await;
+    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+
+    let child_thread_id = harness
+        .control
+        .spawn_agent(
+            harness.config.clone(),
+            text_input("hello child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect("child spawn should succeed");
+    let grandchild_thread_id = harness
+        .control
+        .spawn_agent(
+            harness.config.clone(),
+            text_input("hello grandchild"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: child_thread_id,
+                depth: 2,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("worker".to_string()),
+            })),
+        )
+        .await
+        .expect("grandchild spawn should succeed");
+
+    let child_thread = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child thread should exist");
+    let grandchild_thread = harness
+        .manager
+        .get_thread(grandchild_thread_id)
+        .await
+        .expect("grandchild thread should exist");
+    persist_thread_for_tree_resume(&parent_thread, "parent persisted").await;
+    persist_thread_for_tree_resume(&child_thread, "child persisted").await;
+    persist_thread_for_tree_resume(&grandchild_thread, "grandchild persisted").await;
+    let state_db = parent_thread
+        .state_db()
+        .expect("sqlite state db should be available");
+    wait_for_live_thread_spawn_children(&harness.control, parent_thread_id, &[child_thread_id])
+        .await;
+    wait_for_live_thread_spawn_children(&harness.control, child_thread_id, &[grandchild_thread_id])
+        .await;
+
+    let _ = harness
+        .control
+        .shutdown_live_agent(child_thread_id)
+        .await
+        .expect("child shutdown should succeed");
+
+    assert_eq!(
+        harness.control.get_status(child_thread_id).await,
+        AgentStatus::NotFound
+    );
+    assert_ne!(
+        harness.control.get_status(grandchild_thread_id).await,
+        AgentStatus::NotFound
+    );
+
+    let open_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("open descendants should load");
+    assert_eq!(open_descendants, vec![grandchild_thread_id]);
+
+    let closed_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Closed,
+        )
+        .await
+        .expect("closed descendants should load");
+    assert_eq!(closed_descendants, vec![child_thread_id]);
+
+    let _ = harness
+        .control
+        .shutdown_agent_tree(parent_thread_id)
+        .await
+        .expect("tree shutdown after child shutdown should succeed");
+}
+
+#[tokio::test]
+async fn resume_agent_from_rollout_continues_resuming_other_open_siblings_when_one_descendant_resume_fails()
+ {
+    let harness = AgentControlHarness::new().await;
+    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+
+    let failing_child_thread_id = harness
+        .control
+        .spawn_agent(
+            harness.config.clone(),
+            text_input("hello failing child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect("failing child spawn should succeed");
+    let healthy_child_thread_id = harness
+        .control
+        .spawn_agent(
+            harness.config.clone(),
+            text_input("hello healthy child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("worker".to_string()),
+            })),
+        )
+        .await
+        .expect("healthy child spawn should succeed");
+
+    let failing_child_thread = harness
+        .manager
+        .get_thread(failing_child_thread_id)
+        .await
+        .expect("failing child thread should exist");
+    let healthy_child_thread = harness
+        .manager
+        .get_thread(healthy_child_thread_id)
+        .await
+        .expect("healthy child thread should exist");
+    persist_thread_for_tree_resume(&parent_thread, "parent persisted").await;
+    persist_thread_for_tree_resume(&failing_child_thread, "failing child persisted").await;
+    persist_thread_for_tree_resume(&healthy_child_thread, "healthy child persisted").await;
+    let state_db = parent_thread
+        .state_db()
+        .expect("sqlite state db should be available for sibling resume failure test");
+    wait_for_live_thread_spawn_children(
+        &harness.control,
+        parent_thread_id,
+        &[failing_child_thread_id, healthy_child_thread_id],
+    )
+    .await;
+
+    let failing_child_rollout_path = failing_child_thread
+        .rollout_path()
+        .expect("failing child thread should have rollout path");
+    let report = harness
+        .manager
+        .shutdown_all_threads_bounded(Duration::from_secs(5))
+        .await;
+    assert_eq!(report.submit_failed, Vec::<ThreadId>::new());
+    assert_eq!(report.timed_out, Vec::<ThreadId>::new());
+    tokio::fs::remove_file(&failing_child_rollout_path)
+        .await
+        .expect("failing child rollout path should be removable");
+
+    let resumed_parent_thread_id = harness
+        .control
+        .resume_agent_from_rollout(
+            harness.config.clone(),
+            parent_thread_id,
+            SessionSource::Exec,
+        )
+        .await
+        .expect("root resume should succeed");
+    assert_eq!(resumed_parent_thread_id, parent_thread_id);
+    assert_ne!(
+        harness.control.get_status(parent_thread_id).await,
+        AgentStatus::NotFound
+    );
+    assert_eq!(
+        harness.control.get_status(failing_child_thread_id).await,
+        AgentStatus::NotFound
+    );
+    assert_ne!(
+        harness.control.get_status(healthy_child_thread_id).await,
+        AgentStatus::NotFound
+    );
+
+    let open_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("open descendants should load");
+    assert_eq!(open_descendants, vec![healthy_child_thread_id]);
+
+    let closed_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            parent_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Closed,
+        )
+        .await
+        .expect("closed descendants should load");
+    assert_eq!(closed_descendants, vec![failing_child_thread_id]);
+
+    let _ = harness
+        .control
+        .shutdown_agent_tree(parent_thread_id)
+        .await
+        .expect("tree shutdown after sibling resume should succeed");
 }
