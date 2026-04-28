@@ -1473,7 +1473,7 @@ impl Session {
         }
     }
 
-    /// Forwards terminal turn events from spawned MultiAgentV2 children to their direct parent.
+    /// Forwards terminal child events from spawned MultiAgentV2 children to their direct parent.
     async fn maybe_notify_parent_of_terminal_turn(
         &self,
         turn_context: &TurnContext,
@@ -1483,14 +1483,18 @@ impl Session {
             return;
         }
 
-        if !matches!(msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)) {
+        if !matches!(
+            msg,
+            EventMsg::TurnComplete(_)
+                | EventMsg::TurnAborted(_)
+                | EventMsg::Error(_)
+                | EventMsg::ShutdownComplete
+        ) {
             return;
         }
 
         let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id,
-            agent_path: Some(child_agent_path),
-            ..
+            parent_thread_id, ..
         }) = &turn_context.session_source
         else {
             return;
@@ -1502,6 +1506,21 @@ impl Session {
         if !is_final(&status) {
             return;
         }
+
+        if let Some(state_db_ctx) = self.state_db() {
+            self.services
+                .agent_control
+                .persist_closed_spawn_edge_with_state_db(&state_db_ctx, self.conversation_id)
+                .await;
+        }
+
+        let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            agent_path: Some(child_agent_path),
+            ..
+        }) = &turn_context.session_source
+        else {
+            return;
+        };
 
         self.forward_child_completion_to_parent(*parent_thread_id, child_agent_path, status)
             .await;

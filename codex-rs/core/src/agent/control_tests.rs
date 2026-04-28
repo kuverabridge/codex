@@ -1442,12 +1442,23 @@ async fn completion_watcher_notifies_parent_when_child_is_missing() {
 #[tokio::test]
 async fn child_terminal_error_persists_closed_edge() {
     let harness = AgentControlHarness::new().await;
-    let (parent_thread_id, parent_thread) = harness.start_thread().await;
+    let mut config = harness.config.clone();
+    config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .expect("test config should allow multi-agent v2");
+    let parent = harness
+        .manager
+        .start_thread(config.clone())
+        .await
+        .expect("parent thread should start");
+    let parent_thread_id = parent.thread_id;
+    let parent_thread = parent.thread;
 
     let child_thread_id = harness
         .control
         .spawn_agent(
-            harness.config.clone(),
+            config,
             text_input("hello child"),
             Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id,
@@ -1495,6 +1506,92 @@ async fn child_terminal_error_persists_closed_edge() {
     })
     .await
     .expect("terminal child should retain its final errored status");
+
+    wait_for_thread_spawn_children_with_status(
+        &state_db,
+        parent_thread_id,
+        DirectionalThreadSpawnEdgeStatus::Open,
+        &[],
+    )
+    .await;
+    wait_for_thread_spawn_children_with_status(
+        &state_db,
+        parent_thread_id,
+        DirectionalThreadSpawnEdgeStatus::Closed,
+        &[child_thread_id],
+    )
+    .await;
+
+    let _ = harness
+        .control
+        .shutdown_agent_tree(parent_thread_id)
+        .await
+        .expect("tree shutdown should succeed");
+}
+
+#[tokio::test]
+async fn child_terminal_shutdown_persists_closed_edge() {
+    let harness = AgentControlHarness::new().await;
+    let mut config = harness.config.clone();
+    config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .expect("test config should allow multi-agent v2");
+    let parent = harness
+        .manager
+        .start_thread(config.clone())
+        .await
+        .expect("parent thread should start");
+    let parent_thread_id = parent.thread_id;
+    let parent_thread = parent.thread;
+
+    let child_thread_id = harness
+        .control
+        .spawn_agent(
+            config,
+            text_input("hello child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect("child spawn should succeed");
+
+    let child_thread = harness
+        .manager
+        .get_thread(child_thread_id)
+        .await
+        .expect("child thread should exist");
+    let state_db = parent_thread
+        .state_db()
+        .expect("sqlite state db should be available for child terminal shutdown test");
+
+    child_thread
+        .codex
+        .session
+        .send_event(
+            child_thread.codex.session.new_default_turn().await.as_ref(),
+            EventMsg::ShutdownComplete,
+        )
+        .await;
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                harness.control.get_status(child_thread_id).await,
+                AgentStatus::Shutdown
+            ) {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("terminal child should retain its shutdown status");
 
     wait_for_thread_spawn_children_with_status(
         &state_db,
@@ -2366,7 +2463,7 @@ async fn resume_closed_child_reopens_open_descendants() {
         )
         .await
         .expect("open descendants should load");
-    assert_eq!(open_descendants, vec![grandchild_thread_id]);
+    assert_eq!(open_descendants, Vec::<ThreadId>::new());
 
     let closed_descendants = state_db
         .list_thread_spawn_descendants_with_status(
@@ -2376,6 +2473,15 @@ async fn resume_closed_child_reopens_open_descendants() {
         .await
         .expect("closed descendants should load");
     assert_eq!(closed_descendants, vec![child_thread_id]);
+
+    let child_open_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            child_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("child open descendants should load");
+    assert_eq!(child_open_descendants, vec![grandchild_thread_id]);
 
     let resumed_child_thread_id = harness
         .control
@@ -2736,7 +2842,7 @@ async fn resume_agent_from_rollout_skips_descendants_when_parent_resume_fails() 
         )
         .await
         .expect("open descendants should load");
-    assert_eq!(open_descendants, vec![grandchild_thread_id]);
+    assert_eq!(open_descendants, Vec::<ThreadId>::new());
 
     let closed_descendants = state_db
         .list_thread_spawn_descendants_with_status(
@@ -2746,6 +2852,15 @@ async fn resume_agent_from_rollout_skips_descendants_when_parent_resume_fails() 
         .await
         .expect("closed descendants should load");
     assert_eq!(closed_descendants, vec![child_thread_id]);
+
+    let child_open_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            child_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("child open descendants should load");
+    assert_eq!(child_open_descendants, vec![grandchild_thread_id]);
 
     let _ = harness
         .control
@@ -2833,7 +2948,7 @@ async fn shutdown_live_agent_marks_only_target_edge_closed() {
         )
         .await
         .expect("open descendants should load");
-    assert_eq!(open_descendants, vec![grandchild_thread_id]);
+    assert_eq!(open_descendants, Vec::<ThreadId>::new());
 
     let closed_descendants = state_db
         .list_thread_spawn_descendants_with_status(
@@ -2843,6 +2958,15 @@ async fn shutdown_live_agent_marks_only_target_edge_closed() {
         .await
         .expect("closed descendants should load");
     assert_eq!(closed_descendants, vec![child_thread_id]);
+
+    let child_open_descendants = state_db
+        .list_thread_spawn_descendants_with_status(
+            child_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("child open descendants should load");
+    assert_eq!(child_open_descendants, vec![grandchild_thread_id]);
 
     let _ = harness
         .control

@@ -2904,12 +2904,14 @@ async fn wait_agent_returns_errored_status_without_timeout() {
         .await
         .expect("subscribe should succeed");
 
+    let agent_turn = thread.thread.codex.session.new_default_turn().await;
+
     thread
         .thread
         .codex
         .session
         .send_event(
-            turn.as_ref(),
+            agent_turn.as_ref(),
             EventMsg::Error(ErrorEvent {
                 message: "simulated 502".to_string(),
                 codex_error_info: None,

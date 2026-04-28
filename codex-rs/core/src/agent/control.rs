@@ -956,11 +956,6 @@ impl AgentControl {
                 return;
             };
             let child_thread = state.get_thread(child_thread_id).await.ok();
-            if let Some(thread) = child_thread.as_ref() {
-                control
-                    .persist_closed_spawn_edge_for_thread(thread, child_thread_id)
-                    .await;
-            }
             let message = format_subagent_notification_message(child_reference.as_str(), &status);
             if child_agent_path.is_some()
                 && child_thread
@@ -1195,7 +1190,7 @@ impl AgentControl {
             .await;
     }
 
-    async fn persist_closed_spawn_edge_with_state_db(
+    pub(crate) async fn persist_closed_spawn_edge_with_state_db(
         &self,
         state_db_ctx: &state_db::StateDbHandle,
         thread_id: ThreadId,
