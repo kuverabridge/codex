@@ -34,6 +34,8 @@ const MAX_REQUEST_MAX_RETRIES: u64 = 100;
 
 const OPENAI_PROVIDER_NAME: &str = "OpenAI";
 pub const OPENAI_PROVIDER_ID: &str = "openai";
+pub const OPENAI_API_BASE_URL: &str = "https://api.openai.com/v1";
+pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const AMAZON_BEDROCK_PROVIDER_NAME: &str = "Amazon Bedrock";
 pub const AMAZON_BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
 pub const AMAZON_BEDROCK_DEFAULT_BASE_URL: &str = "https://bedrock-mantle.us-east-1.api.aws/v1";
@@ -233,9 +235,9 @@ impl ModelProviderInfo {
             auth_mode,
             Some(AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens | AuthMode::AgentIdentity)
         ) {
-            "https://chatgpt.com/backend-api/codex"
+            CHATGPT_CODEX_BASE_URL
         } else {
-            "https://api.openai.com/v1"
+            OPENAI_API_BASE_URL
         };
         let base_url = self
             .base_url
@@ -383,12 +385,21 @@ impl ModelProviderInfo {
     }
 
     pub fn supports_remote_compaction(&self) -> bool {
-        self.is_openai() || is_azure_responses_provider(&self.name, self.base_url.as_deref())
+        (self.is_openai() && is_known_openai_base_url(self.base_url.as_deref()))
+            || is_azure_responses_provider(&self.name, self.base_url.as_deref())
     }
 
     pub fn has_command_auth(&self) -> bool {
         self.auth.is_some()
     }
+}
+
+fn is_known_openai_base_url(base_url: Option<&str>) -> bool {
+    let Some(base_url) = base_url else {
+        return true;
+    };
+    let normalized = base_url.trim_end_matches('/');
+    normalized == OPENAI_API_BASE_URL || normalized == CHATGPT_CODEX_BASE_URL
 }
 
 pub const DEFAULT_LMSTUDIO_PORT: u16 = 1234;

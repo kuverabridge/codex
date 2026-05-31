@@ -140,6 +140,14 @@ fn test_supports_remote_compaction_for_openai() {
 }
 
 #[test]
+fn test_does_not_support_remote_compaction_for_openai_compatible_custom_base_url() {
+    let provider =
+        ModelProviderInfo::create_openai_provider(Some("https://proxy.example.com/v1".into()));
+
+    assert!(!provider.supports_remote_compaction());
+}
+
+#[test]
 fn test_supports_remote_compaction_for_azure_name() {
     let provider = ModelProviderInfo {
         name: "Azure".into(),
